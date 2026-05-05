@@ -77,12 +77,30 @@ class Manifest:
     qm9_url: str
 
     def summary(self) -> str:
-        """Multi-line, human-readable string summarizing the build.
+        def drop_str(before: int, after: int) -> str:
+            n = before - after
+            pct = n / before * 100 if before > 0 else 0
+            return f"(-{n:,}, {pct:.2f}%)"
 
-        Should report n at each stage, drop counts and percentages,
-        final shapes, max_len, and vocab_size. Used by main().
-        """
-        raise NotImplementedError
+        lines = [
+            "",
+            "QM9 dataset summary",
+            "-------------------",
+            f"{'Raw molecules:':<32} {self.n_raw:>10,}",
+            f"{'After RDKit canonicalize:':<32} {self.n_after_canonical:>10,}  "
+            f"{drop_str(self.n_raw, self.n_after_canonical)}",
+            f"{'After SELFIES round-trip:':<32} {self.n_after_selfies:>10,}  "
+            f"{drop_str(self.n_after_canonical, self.n_after_selfies)}",
+            f"{'After length filter (<=' + str(self.max_len) + '):':<32} "
+            f"{self.n_after_length_filter:>10,}  "
+            f"{drop_str(self.n_after_selfies, self.n_after_length_filter)}",
+            "",
+            f"Splits:  train={self.n_train:,}   val={self.n_val:,}   test={self.n_test:,}",
+            f"max_len:    {self.max_len}",
+            f"vocab_size: {self.vocab_size}",
+            "",
+        ]
+        return "\n".join(lines)
 
 
 # ---- Pipeline functions ----------------------------------------------------
@@ -258,13 +276,14 @@ def filter_by_length(
     Smell test (postcondition):
         - For every s in kept: len(list(sf.split_selfies(s))) <= max_len
     """
+    kept = []
     n_dropped = 0
-    filtered_list = selfies_list
     for s in selfies_list:
-        if len(list(sf.split_selfies(s))) > max_len:
-            filtered_list.remove(s)
-            n_dropped = n_dropped + 1
-    return (selfies_list, n_dropped)
+        if len(list(sf.split_selfies(s))) <= max_len:
+            kept.append(s)
+        else:
+            n_dropped += 1
+    return (kept, n_dropped)
 
 
 def build_vocab(selfies_list: list[str]) -> dict[str, int]:
@@ -474,7 +493,10 @@ def _print_summary(d: dict) -> None:
 
     Implementation is straightforward formatted printing from d['manifest'].
     """
-    raise NotImplementedError
+    m = d['manifest']
+    manifest = Manifest(**m)
+    print(manifest.summary())
+    print(f"Tokens tensor shape: {list(d['tokens'].shape)}")
 
 
 def main():
