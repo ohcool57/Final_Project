@@ -57,7 +57,9 @@ def forward_process(
         - At t=1 (full masking): zt should equal mask_id everywhere.
         - Non-masked positions must be identical to x0 (no token substitution).
     """
-    raise NotImplementedError
+    t_expanded = t.unsqueeze(-1).expand_as(x0)
+    mask = torch.bernoulli(t_expanded.float())
+    return torch.where(mask.bool(), torch.full_like(x0, mask_id), x0)
 
 
 # ---- Training objective ----------------------------------------------------
@@ -109,7 +111,14 @@ def mdlm_loss(
         - With logits that perfectly predict x0, loss should be near zero.
         - With random logits and t close to 1, loss should be large and positive.
     """
-    raise NotImplementedError
+    # Compute cross entropy for every predicted token
+    ce = F.cross_entropy(logits.transpose(1,2), x0, reduction="none")
+    # Get the mask on our tokens
+    masked = (zt != x0).float()
+    # Get the sum of the loss over all tokens, weighted by time
+    loss = (ce * masked).sum(dim=-1) / t
+    # return the loss
+    return loss.mean()
 
 
 # ---- Ancestral sampler -----------------------------------------------------
@@ -176,4 +185,18 @@ def sample(
         - result.dtype == torch.long
         - (result == mask_id).sum() == 0  # no masks remaining
     """
-    raise NotImplementedError
+    z = torch.full((n_samples, max_len), mask_id, dtype=torch.long)
+    with torch.no_grad():
+        for i in reversed(range(T)):
+            t_now = (i+1) / T
+            t_next = i / T
+            t_tensor = torch.full((n_samples,), t_now, device=device)
+            logits = model(z, t_tensor)
+            x0_hat = torch.distributions.Categorical(logits=logits).sample()
+            ratio = t_next / t_now if t_now > 0 else 0.0
+            keep_masked = torch.bernoulli(
+                torch.full_like(z.float(), ratio)
+            ).bool()
+            is_masked = (z == mask_id)
+            z = torch.where(is_masked & ~keep_masked, x0_hat, z)
+    return z
