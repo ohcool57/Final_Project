@@ -186,7 +186,7 @@ def sample(
         - result.dtype == torch.long
         - (result == mask_id).sum() == 0  # no masks remaining
     """
-    z = torch.full((n_samples, max_len), mask_id, dtype=torch.long)
+    z = torch.full((n_samples, max_len), mask_id, dtype=torch.long, device=device)
     with torch.no_grad():
         for i in reversed(range(T)):
             t_now = (i+1) / T

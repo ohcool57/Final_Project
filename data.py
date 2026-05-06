@@ -55,6 +55,14 @@ LENGTH_PERCENTILE = 99.5
 CACHE_FILENAME = "qm9_processed.pt"
 RAW_FILENAME = "qm9.csv"
 
+# MOSES constants
+MOSES_CACHE_FILENAME = "moses_processed.pt"
+MOSES_SUBSAMPLE = 250_000   # draw from ~1.58M; keeps T4 training in a few hours
+MOSES_TRAIN_SIZE = 200_000
+MOSES_VAL_SIZE = 25_000     # test = remainder (~25k)
+MOSES_URL = "https://media.githubusercontent.com/media/molecularsets/moses/master/data/train.csv"
+MOSES_RAW_FILENAME = "moses_train.csv"
+
 
 # ---- Data structures -------------------------------------------------------
 
@@ -75,6 +83,7 @@ class Manifest:
     vocab_size: int
     seed: int
     qm9_url: str
+    source: str = "qm9"  # 'qm9' or 'moses'
 
     def summary(self) -> str:
         def drop_str(before: int, after: int) -> str:
@@ -84,7 +93,7 @@ class Manifest:
 
         lines = [
             "",
-            "QM9 dataset summary",
+            f"{self.source.upper()} dataset summary",
             "-------------------",
             f"{'Raw molecules:':<32} {self.n_raw:>10,}",
             f"{'After RDKit canonicalize:':<32} {self.n_after_canonical:>10,}  "
@@ -473,6 +482,104 @@ def build_dataset(
     return d
 
 
+# ---- MOSES pipeline --------------------------------------------------------
+
+def download_or_load_moses(
+    data_dir: Path,
+    subsample: int = MOSES_SUBSAMPLE,
+    seed: int = DEFAULT_SEED,
+) -> list[str]:
+    dest = data_dir / MOSES_RAW_FILENAME
+    if not dest.exists():
+        print(f"Downloading MOSES train CSV (~50MB)...")
+        urlretrieve(MOSES_URL, str(dest))
+    df = pd.read_csv(dest)
+    all_smiles = df['SMILES'].tolist()
+    print(f"MOSES train set: {len(all_smiles):,} molecules. "
+          f"Subsampling {subsample:,}...")
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(len(all_smiles), size=min(subsample, len(all_smiles)),
+                     replace=False)
+    return [all_smiles[i] for i in sorted(idx)]
+
+
+def build_dataset_moses(
+    data_dir: Path,
+    force_rebuild: bool = False,
+    seed: int = DEFAULT_SEED,
+    subsample: int = MOSES_SUBSAMPLE,
+    train_size: int = MOSES_TRAIN_SIZE,
+    val_size: int = MOSES_VAL_SIZE,
+) -> dict:
+    """Build (or load from cache) the MOSES dataset.
+
+    Runs the same pipeline as build_dataset but sourced from MOSES:
+        1. Load and subsample MOSES training SMILES via molsets API.
+        2. Canonicalize via RDKit.
+        3. Convert to SELFIES with round-trip check.
+        4. Compute max_len at 99.5th percentile.
+        5. Filter by length.
+        6. Build vocab.
+        7. Tokenize and pad.
+        8. Make train/val/test split.
+        9. Cache to {data_dir}/moses_processed.pt.
+
+    Args:
+        data_dir:    Directory for cache file.
+        force_rebuild: Ignore cache and rebuild from scratch.
+        seed:        RNG seed for subsample and split.
+        subsample:   How many MOSES molecules to draw.
+        train_size:  Training split size.
+        val_size:    Validation split size.
+
+    Returns:
+        dict with keys: tokens, train_idx, val_idx, test_idx, vocab,
+        manifest, max_len. Same schema as build_dataset.
+    """
+    cache_path = data_dir / MOSES_CACHE_FILENAME
+    print(cache_path)
+    if cache_path.exists() and not force_rebuild:
+        return torch.load(cache_path, weights_only=False)
+
+    raw_smiles = download_or_load_moses(data_dir=data_dir, subsample=subsample, seed=seed)
+    n_raw = len(raw_smiles)
+    canon_smiles, _ = canonicalize_smiles(raw_smiles)
+    selfies, _ = smiles_to_selfies(canon_smiles)
+    max_len = compute_max_len(selfies)
+    filtered_selfies, _ = filter_by_length(selfies, max_len)
+    vocab = build_vocab(filtered_selfies)
+    tokens = tokenize_and_pad(filtered_selfies, vocab, max_len)
+    train_idx, val_idx, test_idx = make_splits(
+        len(filtered_selfies), train_size=train_size, val_size=val_size,
+        seed=seed,
+    )
+    manifest = Manifest(
+        n_raw=n_raw,
+        n_after_canonical=len(canon_smiles),
+        n_after_selfies=len(selfies),
+        n_after_length_filter=len(filtered_selfies),
+        n_train=len(train_idx),
+        n_val=len(val_idx),
+        n_test=len(test_idx),
+        max_len=max_len,
+        vocab_size=len(vocab),
+        seed=seed,
+        qm9_url="",
+        source="moses",
+    )
+    d = {
+        'tokens':    tokens,
+        'train_idx': train_idx,
+        'val_idx':   val_idx,
+        'test_idx':  test_idx,
+        'vocab':     vocab,
+        'manifest':  asdict(manifest),
+        'max_len':   max_len,
+    }
+    torch.save(d, cache_path)
+    return d
+
+
 # ---- CLI ------------------------------------------------------------------
 
 def _print_summary(d: dict) -> None:
@@ -507,9 +614,16 @@ def main():
                         help="ignore cache and rebuild from scratch")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
                         help="RNG seed for the train/val/test split")
+    parser.add_argument("--dataset", choices=["qm9", "moses"], default="qm9",
+                        help="which dataset to build (default: qm9)")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
-    d = build_dataset(args.data_dir, force_rebuild=args.rebuild, seed=args.seed)
+    if args.dataset == "moses":
+        d = build_dataset_moses(args.data_dir, force_rebuild=args.rebuild,
+                                seed=args.seed)
+    else:
+        d = build_dataset(args.data_dir, force_rebuild=args.rebuild,
+                          seed=args.seed)
     _print_summary(d)
 
 

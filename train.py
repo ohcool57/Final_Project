@@ -218,7 +218,8 @@ def train(args: argparse.Namespace) -> None:
     on_cuda = device.type == "cuda"
     print(f"Using device: {device}")
 
-    d = torch.load(args.data_dir / "qm9_processed.pt", weights_only=False)
+    cache_files = {"qm9": "qm9_processed.pt", "moses": "moses_processed.pt"}
+    d = torch.load(args.data_dir / cache_files[args.dataset], weights_only=False)
     tokens    = d['tokens']
     vocab     = d['vocab']
     max_len   = d['max_len']
@@ -329,6 +330,8 @@ def main():
     # Data
     parser.add_argument("--data_dir", type=Path, default=Path("./data"))
     parser.add_argument("--checkpoint_dir", type=Path, default=Path("./checkpoints"))
+    parser.add_argument("--dataset", choices=["qm9", "moses"], default="qm9",
+                        help="which processed dataset to train on")
 
     # Model
     parser.add_argument("--d_model", type=int, default=256)
