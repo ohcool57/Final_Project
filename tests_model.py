@@ -131,6 +131,7 @@ def test_forward_different_t_different_output():
 def test_forward_batch_independence():
     """Each example in a batch is processed independently."""
     model = _make_model()
+    model.eval()
     zt = _random_batch()
     t = _random_t()
 

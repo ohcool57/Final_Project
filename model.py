@@ -57,7 +57,10 @@ def sinusoidal_time_embedding(t: torch.Tensor, d_model: int) -> torch.Tensor:
         - result.shape == (t.shape[0], d_model)
         - result requires no learned parameters
     """
-    raise NotImplementedError
+    half = d_model // 2
+    freqs = torch.exp(-math.log(10000) * torch.arange(half, device=t.device) / half)
+    args = t.unsqueeze(-1) * freqs.unsqueeze(0)
+    return torch.cat([args.sin(), args.cos()], dim=-1)
 
 
 # ---- Model -----------------------------------------------------------------
@@ -114,8 +117,15 @@ class DenoisingTransformer(nn.Module):
 
         # ---- Output head ---------------------------------------------------
         # TODO: define self.output_head  (nn.Linear: d_model -> vocab_size)
+        self.token_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)
+        self.time_proj = nn.Linear(d_model, d_model)
 
-        raise NotImplementedError
+        self.encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward,
+                                                        dropout=dropout, batch_first=True, norm_first=True)
+        self.transformer = nn.TransformerEncoder(encoder_layer=self.encoder_layer, num_layers=num_layers)
+
+        self.output_head = nn.Linear(d_model, vocab_size)
 
     def forward(self, zt: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         """Run the denoiser forward pass.
@@ -153,8 +163,17 @@ class DenoisingTransformer(nn.Module):
             - result.shape == (B, L, vocab_size)
             - PAD positions in the output are well-defined (not NaN)
         """
-        raise NotImplementedError
-
+        B, L = zt.shape
+        positions = torch.arange(L, device = zt.device, dtype=torch.long).unsqueeze(0).expand(B,L)
+        emb_tokens = self.token_emb(zt)
+        emb_positions = self.pos_emb(positions)
+        emb_time = self.time_proj(
+            sinusoidal_time_embedding(t, d_model=self.d_model)
+        ).unsqueeze(1)
+        sum_emb = emb_tokens + emb_positions + emb_time
+        pad_mask = (zt == self.pad_id)
+        x = self.transformer(sum_emb, src_key_padding_mask=pad_mask)
+        return self.output_head(x)
 
 def build_model(
     vocab_size: int,
@@ -179,4 +198,15 @@ def build_model(
         - sum(p.numel() for p in model.parameters()) gives parameter count
         - Target: ~7M parameters with default config
     """
-    raise NotImplementedError
+    model = DenoisingTransformer(
+        vocab_size=vocab_size,
+        max_len=max_len,
+        d_model=d_model,
+        nhead=nhead,
+        num_layers=num_layers,
+        dim_feedforward=dim_feedforward,
+        dropout=dropout,
+        pad_id=pad_id
+    )
+    print(sum(p.numel() for p in model.parameters()))
+    return model
