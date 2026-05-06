@@ -24,7 +24,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from data import PAD_ID, MASK_ID
 from diffusion import forward_process, mdlm_loss
 from model import build_model
 
@@ -63,7 +62,12 @@ def get_lr(
         - get_lr(warmup_steps, ...) == base_lr
         - get_lr(total_steps, ...) ~= 0.0
     """
-    raise NotImplementedError
+    if step < warmup_steps:
+        lr = base_lr * step / warmup_steps
+    else:
+        progress = (step - warmup_steps) / (total_steps - warmup_steps)
+        lr = base_lr * 0.5 * (1 + math.cos(math.pi * progress))
+    return lr
 
 # ---- Validation ------------------------------------------------------------
 
@@ -92,7 +96,19 @@ def evaluate(
         - Returns a positive float
         - Should be comparable to training loss at the same step
     """
-    raise NotImplementedError
+    model.eval()
+    total_loss = 0.0
+    n_batches = 0
+    torch.manual_seed(0)
+    for (x0,) in val_loader:
+        x0 = x0.to(device)
+        t = torch.rand(x0.shape[0], device=device)
+        zt = forward_process(x0, t)
+        logits = model(zt, t)
+        total_loss += mdlm_loss(logits, x0, zt, t).item()
+        n_batches += 1
+    model.train()
+    return total_loss / n_batches
 
 
 # ---- Checkpoint ------------------------------------------------------------
@@ -124,7 +140,13 @@ def save_checkpoint(
               'config': config,
           }, path)
     """
-    raise NotImplementedError
+    torch.save({
+        'model_state': model.state_dict(),
+        'optimizer_state': optimizer.state_dict(),
+        'step': step,
+        'val_loss': val_loss,
+        'config': config,
+    }, path)
 
 
 def load_checkpoint(
@@ -146,7 +168,9 @@ def load_checkpoint(
         - ckpt = torch.load(path, weights_only=False)
         - model.load_state_dict(ckpt['model_state'])
     """
-    raise NotImplementedError
+    ckpt = torch.load(path, weights_only=False)
+    model.load_state_dict(ckpt['model_state'])
+    return ckpt
 
 
 # ---- Main training loop ----------------------------------------------------
@@ -190,8 +214,112 @@ def train(args: argparse.Namespace) -> None:
     small t. Without clipping, a single unlucky batch near t=0 can destabilize
     training.
     """
-    raise NotImplementedError
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    on_cuda = device.type == "cuda"
+    print(f"Using device: {device}")
 
+    d = torch.load(args.data_dir / "qm9_processed.pt", weights_only=False)
+    tokens    = d['tokens']
+    vocab     = d['vocab']
+    max_len   = d['max_len']
+    train_idx = d['train_idx']
+    val_idx   = d['val_idx']
+    test_idx  = d['test_idx']
+
+    vocab_size = len(vocab)
+
+    # Index into splits
+    train_tokens = tokens[train_idx]
+    val_tokens   = tokens[val_idx]
+
+    if args.sanity_check:
+        print("Sanity check mode: using 1k training molecules")
+        train_tokens = train_tokens[:256]
+    
+    train_loader = DataLoader(TensorDataset(train_tokens), 
+                            batch_size=args.batch_size, shuffle=True)
+    val_loader   = DataLoader(TensorDataset(val_tokens),   
+                            batch_size=args.batch_size, shuffle=False)
+        
+    
+    model = build_model(
+        vocab_size=len(vocab),
+        max_len=max_len,
+        d_model=args.d_model,
+        nhead=args.nhead,
+        num_layers=args.num_layers,
+        dim_feedforward=args.dim_feedforward,
+        dropout=args.dropout,
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        weight_decay=args.weight_decay
+    )
+
+    total_steps = args.epochs * len(train_loader)
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=lambda step: get_lr(step, args.warmup_steps, total_steps, 1.0)
+    )
+
+    best_val_loss = float("inf")
+    step = 0
+    config = vars(args)
+
+    print(f"Training for {args.epochs} epochs, {total_steps} total steps.")
+    print(f"{'Step':>8} {'Train Loss':>12} {'Val Loss':>12} {'LR':>10}")
+    print("-" * 50)
+
+    for epoch in range(args.epochs):
+        model.train()
+        running_loss = 0.0
+        running_steps = 0
+        for batch, in train_loader:
+            x0 = batch.to(device)
+            B = x0.shape[0]
+            t = torch.rand(B, device=device)
+            zt = forward_process(x0, t)
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=on_cuda):
+                logits = model(zt, t)
+                loss = mdlm_loss(logits, x0, zt, t)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad() 
+            running_loss += loss.item()
+            running_steps += 1
+            step += 1
+
+            # Logging
+
+            if step % args.log_every == 0:
+                avg_loss = running_loss / running_steps
+                current_lr = scheduler.get_last_lr()[0]
+                print(f"{step:>8}  {avg_loss:>12.4f}  {'':>12}  {current_lr:>10.2e}")
+                running_loss = 0.0
+                running_steps = 0
+
+            # Validation + checkpoint
+            if step % args.val_every == 0:
+                val_loss = evaluate(model, val_loader, device)
+                current_lr = scheduler.get_last_lr()[0]
+                print(f"{step:>8}  {'':>12}  {val_loss:>12.4f}  {current_lr:>10.2e}  <-- val")
+
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    save_checkpoint(
+                        model, optimizer, step, val_loss,
+                        path=args.checkpoint_dir / "best.pt",
+                        config=config,
+                    )
+                    print(f"          New best val loss: {val_loss:.4f} -- checkpoint saved.")
+
+    print(f"\nTraining complete. Best val loss: {best_val_loss:.4f}")
 
 # ---- CLI -------------------------------------------------------------------
 

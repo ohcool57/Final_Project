@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
+from data import MASK_ID
 
 
 # ---- Forward process -------------------------------------------------------
@@ -25,7 +26,7 @@ import torch.nn.functional as F
 def forward_process(
     x0: torch.Tensor,
     t: torch.Tensor,
-    mask_id: int,
+    mask_id: int = MASK_ID,
 ) -> torch.Tensor:
     """Apply absorbing-state masking to a batch of clean token sequences.
 
