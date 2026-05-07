@@ -163,13 +163,11 @@ def load_checkpoint(
 
     Returns:
         The full checkpoint dict (contains step, val_loss, config).
-
-    Hints:
-        - ckpt = torch.load(path, weights_only=False)
-        - model.load_state_dict(ckpt['model_state'])
     """
     ckpt = torch.load(path, weights_only=False)
     model.load_state_dict(ckpt['model_state'])
+    if optimizer is not None:
+        optimizer.load_state_dict(ckpt['optimizer_state'])
     return ckpt
 
 
@@ -225,24 +223,21 @@ def train(args: argparse.Namespace) -> None:
     max_len   = d['max_len']
     train_idx = d['train_idx']
     val_idx   = d['val_idx']
-    test_idx  = d['test_idx']
 
     vocab_size = len(vocab)
 
-    # Index into splits
     train_tokens = tokens[train_idx]
     val_tokens   = tokens[val_idx]
 
     if args.sanity_check:
-        print("Sanity check mode: using 1k training molecules")
+        print("Sanity check mode: using 256 training molecules")
         train_tokens = train_tokens[:256]
-    
-    train_loader = DataLoader(TensorDataset(train_tokens), 
-                            batch_size=args.batch_size, shuffle=True)
-    val_loader   = DataLoader(TensorDataset(val_tokens),   
-                            batch_size=args.batch_size, shuffle=False)
-        
-    
+
+    train_loader = DataLoader(TensorDataset(train_tokens),
+                              batch_size=args.batch_size, shuffle=True)
+    val_loader   = DataLoader(TensorDataset(val_tokens),
+                              batch_size=args.batch_size, shuffle=False)
+
     model = build_model(
         vocab_size=len(vocab),
         max_len=max_len,
@@ -263,18 +258,45 @@ def train(args: argparse.Namespace) -> None:
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        lr_lambda=lambda step: get_lr(step, args.warmup_steps, total_steps, 1.0)
+        lr_lambda=lambda s: get_lr(s, args.warmup_steps, total_steps, 1.0)
     )
 
+    # ---- Resume from checkpoint if requested --------------------------------
+    start_step  = 0
+    start_epoch = 0
     best_val_loss = float("inf")
-    step = 0
+
+    if args.resume:
+        resume_path = args.checkpoint_dir / "best.pt"
+        if not resume_path.exists():
+            print(f"Warning: --resume set but no checkpoint found at {resume_path}. "
+                  f"Starting from scratch.")
+        else:
+            ckpt = load_checkpoint(resume_path, model, optimizer)
+            start_step    = ckpt['step']
+            start_epoch   = start_step // len(train_loader)
+            best_val_loss = ckpt['val_loss']
+            # Advance scheduler to the correct LR position without re-running
+            # all training steps -- LambdaLR is stateless so stepping is cheap.
+            for _ in range(start_step):
+                scheduler.step()
+            print(f"Resumed from checkpoint:")
+            print(f"  step={start_step}, epoch={start_epoch}, "
+                  f"val_loss={best_val_loss:.4f}")
+            print(f"  LR restored to {scheduler.get_last_lr()[0]:.2e}")
+
+    step   = start_step
     config = vars(args)
 
     print(f"Training for {args.epochs} epochs, {total_steps} total steps.")
+    if start_step > 0:
+        print(f"Resuming from step {start_step} (epoch {start_epoch}).")
     print(f"{'Step':>8} {'Train Loss':>12} {'Val Loss':>12} {'LR':>10}")
     print("-" * 50)
 
     for epoch in range(args.epochs):
+        if epoch < start_epoch:
+            continue  # skip fully completed epochs
         model.train()
         running_loss = 0.0
         running_steps = 0
@@ -332,6 +354,8 @@ def main():
     parser.add_argument("--checkpoint_dir", type=Path, default=Path("./checkpoints"))
     parser.add_argument("--dataset", choices=["qm9", "moses"], default="qm9",
                         help="which processed dataset to train on")
+    parser.add_argument("--resume", action="store_true",
+                        help="resume training from checkpoint_dir/best.pt")
 
     # Model
     parser.add_argument("--d_model", type=int, default=256)

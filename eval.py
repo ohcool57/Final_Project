@@ -315,7 +315,8 @@ def evaluate(args: argparse.Namespace) -> None:
         pathlib.WindowsPath = pathlib.PosixPath
 
     # Load dataset
-    d = torch.load(args.data_dir / "qm9_processed.pt", weights_only=False)
+    cache_files = {"qm9": "qm9_processed.pt", "moses": "moses_processed.pt"}
+    d = torch.load(args.data_dir / cache_files[args.dataset], weights_only=False)
     tokens, vocab, max_len = d['tokens'], d['vocab'], d['max_len']
     vocab_size = len(vocab)
     inv_vocab = {v: k for k, v in vocab.items()}
@@ -387,6 +388,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path,
                         default=Path("./checkpoints/best.pt"))
     parser.add_argument("--data_dir", type=Path, default=Path("./data"))
+    parser.add_argument("--dataset", choices=["qm9", "moses"], default="qm9",
+                        help="which dataset cache to evaluate against")
     parser.add_argument("--output_dir", type=Path, default=Path("./results"))
     parser.add_argument("--n_samples", type=int, default=10_000)
     parser.add_argument("--T", type=int, default=128,
