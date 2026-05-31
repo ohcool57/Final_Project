@@ -1,24 +1,3 @@
-"""
-Evaluation script for trained discrete diffusion model.
-
-Generates molecules from the trained model and evaluates them against
-the QM9 test set using standard molecular generation metrics.
-
-Metrics:
-    - Validity:    fraction of generated SELFIES that decode to valid molecules
-                   (~100% by SELFIES grammar -- sanity check only)
-    - Uniqueness:  fraction of distinct canonical SMILES among generated samples
-    - Novelty:     fraction of generated molecules not in the training set
-    - QED:         Quantitative Estimate of Drug-likeness histogram comparison
-    - FCD:         Frechet ChemNet Distance -- distributional similarity to test set
-
-Usage:
-    python eval.py                              # evaluate with defaults
-    python eval.py --n_samples 10000           # generate 10k molecules
-    python eval.py --checkpoint checkpoints/best.pt
-    python eval.py --T 64                      # fewer denoising steps (faster)
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -37,12 +16,8 @@ from diffusion import sample
 from model import build_model
 from train import load_checkpoint
 
-
 lg = RDLogger.logger()
 lg.setLevel(RDLogger.CRITICAL)
-
-
-# ---- Conversion utilities --------------------------------------------------
 
 def ids_to_selfies(token_ids: torch.Tensor, inv_vocab: dict[int, str],
                    pad_id: int = PAD_ID) -> str:
@@ -58,7 +33,6 @@ def ids_to_selfies(token_ids: torch.Tensor, inv_vocab: dict[int, str],
     """
     tokens = [inv_vocab[int(i.item())] for i in token_ids if int(i.item()) != pad_id]
     return "".join(tokens)
-
 
 def selfies_to_canonical_smiles(selfies_str: str) -> str | None:
     """Convert a SELFIES string to a canonical SMILES string.
@@ -82,7 +56,6 @@ def selfies_to_canonical_smiles(selfies_str: str) -> str | None:
     except Exception:
         return None
 
-
 def generated_ids_to_smiles(
     token_tensor: torch.Tensor,
     inv_vocab: dict[int, str],
@@ -102,9 +75,6 @@ def generated_ids_to_smiles(
         results.append(selfies_to_canonical_smiles(selfies_str))
     return results
 
-
-# ---- Metrics ---------------------------------------------------------------
-
 def compute_validity(smiles_list: list[str | None]) -> float:
     """Fraction of generated molecules that are valid.
 
@@ -119,7 +89,6 @@ def compute_validity(smiles_list: list[str | None]) -> float:
     """
     return sum(s is not None for s in smiles_list) / len(smiles_list)
 
-
 def compute_uniqueness(smiles_list: list[str | None]) -> float:
     """Fraction of valid generated molecules that are structurally distinct.
 
@@ -131,7 +100,6 @@ def compute_uniqueness(smiles_list: list[str | None]) -> float:
     """
     valid = [s for s in smiles_list if s is not None]
     return len(set(valid)) / len(valid)
-
 
 def compute_novelty(
     smiles_list: list[str | None],
@@ -149,7 +117,6 @@ def compute_novelty(
     valid = [s for s in smiles_list if s is not None]
     novel = sum(s not in train_smiles for s in valid)
     return novel / len(valid)
-
 
 def compute_qed(smiles_list: Sequence[str | None]) -> list[float]:
     """Compute QED (drug-likeness) for each valid generated molecule.
@@ -175,7 +142,6 @@ def compute_qed(smiles_list: Sequence[str | None]) -> list[float]:
             continue
     return qeds
 
-
 def compute_fcd(
     generated_smiles: list[str | None],
     test_smiles: list[str],
@@ -199,9 +165,6 @@ def compute_fcd(
     valid_gen = [s for s in generated_smiles if s is not None]
     return fcd(valid_gen, test_smiles)
 
-
-# ---- Training set utilities ------------------------------------------------
-
 def load_split_smiles(
     tokens: torch.Tensor,
     idx: np.ndarray,
@@ -224,9 +187,6 @@ def load_split_smiles(
     smiles_list = generated_ids_to_smiles(split_tokens, inv_vocab)
     return [s for s in smiles_list if s is not None]
 
-
-# ---- Plots -----------------------------------------------------------------
-
 def plot_qed_histogram(
     gen_qed: list[float],
     train_qed: list[float],
@@ -248,7 +208,6 @@ def plot_qed_histogram(
     plt.legend()
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close()
-
 
 def plot_atom_distribution(
     gen_smiles: list[str | None],
@@ -279,7 +238,6 @@ def plot_atom_distribution(
     train_fracs = count_atoms(train_smiles)
     gen_fracs   = count_atoms(gen_smiles)
 
-    # Union of atom types, sorted by train frequency
     all_atoms = sorted(
         set(train_fracs) | set(gen_fracs),
         key=lambda a: -train_fracs.get(a, 0)
@@ -301,8 +259,52 @@ def plot_atom_distribution(
     plt.savefig(save_path, dpi=150, bbox_inches='tight')
     plt.close()
 
+def count_atoms(smiles_iter) -> dict[str, float]:
+    """Count normalised atom-type fractions across a set of molecules."""
+    counts: dict[str, float] = {}
+    for s in smiles_iter:
+        if s is None:
+            continue
+        mol = Chem.MolFromSmiles(s)
+        if mol is None:
+            continue
+        for atom in mol.GetAtoms():
+            sym = atom.GetSymbol()
+            counts[sym] = counts.get(sym, 0) + 1
+    total = sum(counts.values())
+    return {k: v / total for k, v in counts.items()} if total > 0 else counts
 
-# ---- Main ------------------------------------------------------------------
+def save_eval_data(
+    dataset: str,
+    gen_qed: list[float],
+    train_qed: list[float],
+    gen_smiles: list[str | None],
+    train_smiles: list[str],
+    save_path: Path,
+) -> None:
+    """Save QED values and atom fractions to a .npz for combine_plots.py.
+ 
+    Args:
+        dataset:      Dataset name ('qm9' or 'moses').
+        gen_qed:      QED values for generated molecules.
+        train_qed:    QED values for training molecules.
+        gen_smiles:   Generated canonical SMILES (or None).
+        train_smiles: Training set canonical SMILES.
+        save_path:    Path to save the .npz file.
+    """
+    gen_atom_fracs   = count_atoms(gen_smiles)
+    train_atom_fracs = count_atoms(train_smiles)
+ 
+    np.savez(
+        save_path,
+        dataset=dataset,
+        gen_qed=np.array(gen_qed),
+        train_qed=np.array(train_qed),
+        gen_atom_symbols=np.array(list(gen_atom_fracs.keys())),
+        gen_atom_fracs=np.array(list(gen_atom_fracs.values())),
+        train_atom_symbols=np.array(list(train_atom_fracs.keys())),
+        train_atom_fracs=np.array(list(train_atom_fracs.values())),
+    )
 
 def evaluate(args: argparse.Namespace) -> None:
     """Load checkpoint, generate molecules, compute and print all metrics."""
@@ -314,14 +316,12 @@ def evaluate(args: argparse.Namespace) -> None:
     if platform.system() != 'Windows':
         pathlib.WindowsPath = pathlib.PosixPath
 
-    # Load dataset
     cache_files = {"qm9": "qm9_processed.pt", "moses": "moses_processed.pt"}
     d = torch.load(args.data_dir / cache_files[args.dataset], weights_only=False)
     tokens, vocab, max_len = d['tokens'], d['vocab'], d['max_len']
     vocab_size = len(vocab)
     inv_vocab = {v: k for k, v in vocab.items()}
 
-    # Load checkpoint config before building model
     raw_ckpt = torch.load(args.checkpoint, weights_only=False)
     cfg = raw_ckpt['config']
 
@@ -339,12 +339,10 @@ def evaluate(args: argparse.Namespace) -> None:
     model = model.to(device).eval()
     print(f"Loaded checkpoint: step={ckpt['step']}, val_loss={ckpt['val_loss']:.4f}")
 
-    # 3. Build reference SMILES sets (slow ~2 min -- cache if re-running)
     print("Building reference SMILES sets (this takes ~2 min)...")
     train_smiles = set(load_split_smiles(tokens, d['train_idx'], inv_vocab))
     test_smiles  =     load_split_smiles(tokens, d['test_idx'],  inv_vocab)
 
-    # 4. Generate molecules in batches to avoid OOM
     print(f"Generating {args.n_samples} molecules (T={args.T}, batch={args.batch_size})...")
     all_tokens = []
     for _ in range(0, args.n_samples, args.batch_size):
@@ -353,10 +351,8 @@ def evaluate(args: argparse.Namespace) -> None:
         all_tokens.append(batch.cpu())
     token_tensor = torch.cat(all_tokens, dim=0)[:args.n_samples]
 
-    # 5. Convert to SMILES
     gen_smiles = generated_ids_to_smiles(token_tensor, inv_vocab)
 
-    # 6. Compute metrics
     print("Computing metrics...")
     validity   = compute_validity(gen_smiles)
     uniqueness = compute_uniqueness(gen_smiles)
@@ -365,7 +361,6 @@ def evaluate(args: argparse.Namespace) -> None:
     train_qed  = compute_qed(list(train_smiles)[:10_000])  # subsample for speed
     fcd_score  = compute_fcd(gen_smiles, test_smiles, device)
 
-    # 7. Print summary
     print(f"\nEvaluation Results ({args.n_samples} samples)")
     print("=" * 40)
     print(f"Validity:    {validity:.1%}")
@@ -375,13 +370,14 @@ def evaluate(args: argparse.Namespace) -> None:
     print(f"QED (gen):   {np.mean(gen_qed):.4f} +/- {np.std(gen_qed):.4f}")
     print(f"QED (train): {np.mean(train_qed):.4f} +/- {np.std(train_qed):.4f}")
 
-    # 8. Save plots
-    plot_qed_histogram(gen_qed, train_qed,
-                       args.output_dir / "qed_histogram.png")
-    plot_atom_distribution(gen_smiles, list(train_smiles),
-                           args.output_dir / "atom_distribution.png")
-    print(f"\nPlots saved to {args.output_dir}/")
-
+    save_eval_data(
+        dataset=args.dataset,
+        gen_qed=gen_qed,
+        train_qed=train_qed,
+        gen_smiles=gen_smiles,
+        train_smiles=list(train_smiles),
+        save_path=args.output_dir / f"{args.dataset}_eval_data.npz",
+    )
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
@@ -399,7 +395,6 @@ def main():
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     evaluate(args)
-
 
 if __name__ == "__main__":
     main()

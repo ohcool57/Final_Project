@@ -1,0 +1,8 @@
+Evaluation Results (10000 samples)
+========================================
+Validity:    100.0%
+Uniqueness:  98.0%
+Novelty:     54.9%
+FCD:         0.4426
+QED (gen):   0.4631 +/- 0.0770
+QED (train): 0.4649 +/- 0.0744

@@ -9,7 +9,7 @@ Usage:
     python train.py --checkpoint_dir ./ckpt  # custom checkpoint directory
     python train.py --sanity_check           # train on 1k molecules only
 
-The sanity check (--sanity_check) is important: run it first and confirm
+The sanity check (--sanity_check) setting allows you to confirm
 the loss decreases before committing to a full training run.
 """
 
@@ -26,9 +26,6 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from diffusion import forward_process, mdlm_loss
 from model import build_model
-
-
-# ---- Learning rate schedule ------------------------------------------------
 
 def get_lr(
     step: int,
@@ -49,18 +46,6 @@ def get_lr(
 
     Returns:
         Learning rate for this step.
-
-    Hints:
-        - During warmup (step < warmup_steps):
-              lr = base_lr * step / warmup_steps
-        - After warmup:
-              progress = (step - warmup_steps) / (total_steps - warmup_steps)
-              lr = base_lr * 0.5 * (1 + math.cos(math.pi * progress))
-
-    Smell test (postcondition):
-        - get_lr(0, ...) == 0.0
-        - get_lr(warmup_steps, ...) == base_lr
-        - get_lr(total_steps, ...) ~= 0.0
     """
     if step < warmup_steps:
         lr = base_lr * step / warmup_steps
@@ -68,8 +53,6 @@ def get_lr(
         progress = (step - warmup_steps) / (total_steps - warmup_steps)
         lr = base_lr * 0.5 * (1 + math.cos(math.pi * progress))
     return lr
-
-# ---- Validation ------------------------------------------------------------
 
 @torch.no_grad()
 def evaluate(
@@ -86,15 +69,6 @@ def evaluate(
 
     Returns:
         Mean validation loss (float).
-
-    Hints:
-        - model.eval() before the loop, model.train() after
-        - Sample t ~ Uniform(0, 1) for each batch (same as training)
-        - Accumulate total loss and divide by number of batches
-
-    Smell test (postcondition):
-        - Returns a positive float
-        - Should be comparable to training loss at the same step
     """
     model.eval()
     total_loss = 0.0
@@ -109,9 +83,6 @@ def evaluate(
         n_batches += 1
     model.train()
     return total_loss / n_batches
-
-
-# ---- Checkpoint ------------------------------------------------------------
 
 def save_checkpoint(
     model: nn.Module,
@@ -130,15 +101,6 @@ def save_checkpoint(
         val_loss:  Validation loss at this checkpoint.
         path:      File path to save to (e.g. checkpoint_dir / 'best.pt').
         config:    Dict of hyperparameters to save alongside weights.
-
-    Hints:
-        - torch.save({
-              'model_state': model.state_dict(),
-              'optimizer_state': optimizer.state_dict(),
-              'step': step,
-              'val_loss': val_loss,
-              'config': config,
-          }, path)
     """
     torch.save({
         'model_state': model.state_dict(),
@@ -170,9 +132,6 @@ def load_checkpoint(
         optimizer.load_state_dict(ckpt['optimizer_state'])
     return ckpt
 
-
-# ---- Main training loop ----------------------------------------------------
-
 def train(args: argparse.Namespace) -> None:
     """Full training loop.
 
@@ -186,31 +145,6 @@ def train(args: argparse.Namespace) -> None:
 
     Args:
         args: Parsed arguments from main().
-
-    Key implementation notes:
-        - Device selection: use CUDA if available, else CPU.
-        - Dataloader: shuffle=True for train, False for val.
-        - Mixed precision: use torch.autocast if on CUDA.
-        - The LR schedule updates every step (not every epoch).
-        - Use torch.optim.lr_scheduler.LambdaLR with get_lr as the lambda.
-
-    Pseudocode for one training step:
-        x0 = batch[0].to(device)          # (B, L)
-        t  = torch.rand(B, device=device) # ~ Uniform(0, 1)
-        zt = forward_process(x0, t, MASK_ID)
-        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=on_cuda):
-            logits = model(zt, t)
-            loss = mdlm_loss(logits, x0, zt, t)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad()
-
-    Gradient clipping (clip_grad_norm_ with max_norm=1.0) is important here
-    because the 1/t reweighting in mdlm_loss can produce large gradients at
-    small t. Without clipping, a single unlucky batch near t=0 can destabilize
-    training.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     on_cuda = device.type == "cuda"
@@ -261,7 +195,6 @@ def train(args: argparse.Namespace) -> None:
         lr_lambda=lambda s: get_lr(s, args.warmup_steps, total_steps, 1.0)
     )
 
-    # ---- Resume from checkpoint if requested --------------------------------
     start_step  = 0
     start_epoch = 0
     best_val_loss = float("inf")
@@ -276,8 +209,6 @@ def train(args: argparse.Namespace) -> None:
             start_step    = ckpt['step']
             start_epoch   = start_step // len(train_loader)
             best_val_loss = ckpt['val_loss']
-            # Advance scheduler to the correct LR position without re-running
-            # all training steps -- LambdaLR is stateless so stepping is cheap.
             for _ in range(start_step):
                 scheduler.step()
             print(f"Resumed from checkpoint:")
@@ -296,7 +227,7 @@ def train(args: argparse.Namespace) -> None:
 
     for epoch in range(args.epochs):
         if epoch < start_epoch:
-            continue  # skip fully completed epochs
+            continue
         model.train()
         running_loss = 0.0
         running_steps = 0
@@ -318,8 +249,6 @@ def train(args: argparse.Namespace) -> None:
             running_steps += 1
             step += 1
 
-            # Logging
-
             if step % args.log_every == 0:
                 avg_loss = running_loss / running_steps
                 current_lr = scheduler.get_last_lr()[0]
@@ -327,7 +256,6 @@ def train(args: argparse.Namespace) -> None:
                 running_loss = 0.0
                 running_steps = 0
 
-            # Validation + checkpoint
             if step % args.val_every == 0:
                 val_loss = evaluate(model, val_loader, device)
                 current_lr = scheduler.get_last_lr()[0]
@@ -343,8 +271,6 @@ def train(args: argparse.Namespace) -> None:
                     print(f"          New best val loss: {val_loss:.4f} -- checkpoint saved.")
 
     print(f"\nTraining complete. Best val loss: {best_val_loss:.4f}")
-
-# ---- CLI -------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[1])
